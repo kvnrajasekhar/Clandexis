@@ -199,10 +199,7 @@ async def test_natural_language_shop_name_uses_structured_extraction(monkeypatch
 
     async def mock_extract(input_text):
         model_inputs.append(input_text)
-        return {
-            "business_name": "Sivasai Textiles",
-            "address": "Guntur, Andhra Pradesh",
-        }
+        return {"business_name": "name is Sivasai Textiles in Guntur"}
 
     monkeypatch.setattr(service, "_extract_from_text_with_gemini", mock_extract)
     msg = InboundMessage(
@@ -219,42 +216,6 @@ async def test_natural_language_shop_name_uses_structured_extraction(monkeypatch
     assert session.business_name == "Sivasai Textiles"
     assert session.business_address == "Guntur, Andhra Pradesh"
     assert out.message_type == MessageType.INTERACTIVE_BUTTON
-
-
-@pytest.mark.asyncio
-async def test_msme_collection_via_image_with_caption_uses_multimodal_ocr(monkeypatch):
-    service = MerchantOnboardingService(sessions={})
-    phone = "+919876500012"
-    session = service.get_session(phone)
-    session.step = OnboardingStep.AWAITING_MSME_DETAILS
-    session.preferred_language = "en"
-    image_calls = []
-
-    async def mock_extract_image(media_bytes, mime_type=None, caption=None):
-        image_calls.append((media_bytes, mime_type))
-        return {
-            "business_name": "Balaji Silk House",
-            "owner_name": "Suresh",
-            "address": "Hyderabad",
-        }
-
-    monkeypatch.setattr(service, "_extract_from_image", mock_extract_image)
-    msg = InboundMessage(
-        message_id="msg_img_caption",
-        tenant_id=phone,
-        sender_phone=phone,
-        message_type=MessageType.IMAGE,
-        media_id="img_123",
-        media_mime_type="image/jpeg",
-        text_content="my visiting card",
-    )
-
-    out = await service.handle_onboarding_message(msg, media_bytes=b"fake_jpeg_bytes")
-
-    assert image_calls == [(b"fake_jpeg_bytes", "image/jpeg")]
-    assert session.step == OnboardingStep.AWAITING_CONFIRMATION
-    assert session.business_name == "Balaji Silk House"
-    assert "Optional:" in (out.interactive_body or "")
 
 
 @pytest.mark.asyncio

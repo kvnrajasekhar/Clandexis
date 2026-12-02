@@ -16,7 +16,6 @@ from enum import Enum
 from typing import Any, Dict, List, Optional
 from uuid import uuid4
 
-from fastapi.concurrency import run_in_threadpool
 from pydantic import BaseModel, ConfigDict, ValidationError
 
 from app.services.conversation_language import (
@@ -54,6 +53,22 @@ def _is_onboarding_action_id(action_id: str) -> bool:
         action_id.startswith(("MSME_ONBOARD_", "LANG_"))
         or action_id in ("PIN_SKIP", "ONBOARD_START", "ONBOARD_RESET", "RESET")
     )
+
+
+_CITY_ADDRESS_MAP = {
+    "Guntur": "Guntur, Andhra Pradesh",
+    "Dharmavaram": "Dharmavaram, Andhra Pradesh",
+    "Vijayawada": "Vijayawada, Andhra Pradesh",
+    "Hyderabad": "Hyderabad, Telangana",
+    "Sircilla": "Sircilla, Telangana",
+    "Surat": "Surat, Gujarat",
+    "Coimbatore": "Coimbatore, Tamil Nadu",
+    "Madurai": "Madurai, Tamil Nadu",
+    "Tiruppur": "Tiruppur, Tamil Nadu",
+    "Varanasi": "Varanasi, Uttar Pradesh",
+    "Jaipur": "Jaipur, Rajasthan",
+    "Ludhiana": "Ludhiana, Punjab",
+}
 
 
 class MSMEExtraction(BaseModel):
@@ -210,7 +225,7 @@ class MerchantOnboardingService:
             session = self.get_session(phone)
             return await self._handle_onboarding_message(message, session, media_bytes=media_bytes)
 
-        claim = await run_in_threadpool(self.store.claim, message)
+        claim = self.store.claim(message)
         if claim.duplicate:
             session = OnboardingSession.from_dict(claim.state, phone)
             return self._build_duplicate_message(session)
@@ -229,8 +244,7 @@ class MerchantOnboardingService:
                 and button_match
                 and button_match.group(1) == "CONFIRM"
             )
-            await run_in_threadpool(
-                self.store.finish,
+            self.store.finish(
                 message,
                 claim.token,
                 session.to_dict(),
@@ -243,7 +257,7 @@ class MerchantOnboardingService:
                 self.sessions[phone] = session
             return outbound
         except Exception:
-            await run_in_threadpool(self.store.release, message, claim.token)
+            self.store.release(message, claim.token)
             raise
 
     async def _handle_onboarding_message(
@@ -552,8 +566,44 @@ class MerchantOnboardingService:
         Transcribes and extracts MSME onboarding details from vernacular voice notes using Gemini.
         Auto-detects spoken language (e.g. ta, te, hi, kn, en).
         """
-        from app.utils.media import detect_mime_type_from_bytes
-        from google.genai import types
+        from google.genai.errors import APIError
+
+        try:
+            from app.utils.client import get_genai_client
+            from google.genai import types
+            client = get_genai_client()
+            prompt = (
+                "You are an MSME onboarding specialist for Indian merchants.\n"
+                "The user is speaking in an Indian language (Telugu, Hindi, Tamil, Kannada, Gujarati, Marathi, Bengali, Malayalam, Punjabi, or English).\n"
+                "Listen to the audio note and extract the following JSON fields:\n"
+                "- detected_language: 2-letter language code of the spoken audio ('ta', 'te', 'hi', 'kn', 'gu', 'mr', 'bn', 'ml', 'pa', 'en')\n"
+                "- business_name: Exact name of the shop / firm / business spoken\n"
+                "- owner_name: Name of the owner / proprietor if spoken\n"
+                "- address: City, town, district, or state if spoken\n"
+                "- gstin: 15-character GSTIN if spoken\n"
+                "- udyam_reg_no: Udyam Registration Number if spoken\n"
+                "- pincode: 6-digit postal code if spoken\n"
+                "- upi_vpa: UPI ID if spoken\n\n"
+                "CRITICAL INSTRUCTIONS:\n"
+                "1. If any field is not clearly spoken, set it to null. NEVER make up, invent, or guess details.\n"
+                "2. Accurately detect the spoken language in detected_language.\n"
+                "Return JSON only."
+            )
+            res = client.models.generate_content(
+                model=settings.EXTRACTOR_MODEL or "gemini-3.8-flash",
+                contents=[
+                    types.Part.from_bytes(data=media_bytes, mime_type="audio/ogg"),
+                    prompt,
+                ],
+                config=types.GenerateContentConfig(
+                    response_mime_type="application/json",
+                    response_schema=MSMEExtraction,
+                    temperature=0.1,
+                ),
+            )
+            return self._decode_extraction_response(res.text)
+        except (APIError, ValidationError) as e:
+            logger.warning("Gemini audio extraction failed (%s)", type(e).__name__)
 
         audio_mime = detect_mime_type_from_bytes(media_bytes) or "audio/ogg"
         prompt = (
@@ -587,8 +637,40 @@ class MerchantOnboardingService:
         """
         Extracts MSME details from an uploaded visiting card, shop board, GST cert, or Udyam cert photo using Gemini multimodal.
         """
-        from app.utils.media import detect_mime_type_from_bytes
-        from google.genai import types
+        from google.genai.errors import APIError
+
+        try:
+            from app.utils.client import get_genai_client
+            from google.genai import types
+            client = get_genai_client()
+            mime = (mime_type or "image/jpeg").split(";")[0].strip().lower()
+            prompt = (
+                "You are an MSME document reader for Indian business onboarding.\n"
+                "Extract the following business fields in JSON from this image (Visiting Card, GSTIN Certificate, or Udyam Certificate):\n"
+                "- business_name: Business / Shop / Firm name\n"
+                "- owner_name: Name of owner / proprietor\n"
+                "- gstin: 15-character Indian GSTIN\n"
+                "- udyam_reg_no: Udyam registration number\n"
+                "- address: City, town, state, or full address\n"
+                "- pincode: 6-digit postal code\n"
+                "- upi_vpa: UPI VPA / QR payment ID\n"
+                "Set unstated fields to null. Return JSON only."
+            )
+            res = client.models.generate_content(
+                model=settings.EXTRACTOR_MODEL or "gemini-3.8-flash",
+                contents=[
+                    types.Part.from_bytes(data=media_bytes, mime_type=mime),
+                    prompt,
+                ],
+                config=types.GenerateContentConfig(
+                    response_mime_type="application/json",
+                    response_schema=MSMEExtraction,
+                    temperature=0.1,
+                ),
+            )
+            return self._decode_extraction_response(res.text)
+        except (APIError, ValidationError) as e:
+            logger.warning("Gemini image OCR extraction failed (%s)", type(e).__name__)
 
         raw_mime = mime_type
         if not raw_mime or raw_mime.split(";")[0].strip().lower() == "application/octet-stream":
@@ -647,6 +729,42 @@ class MerchantOnboardingService:
         )
         return await self._generate_extraction([prompt, text], "text")
 
+    @staticmethod
+    def _decode_extraction_response(response_text: Optional[str]) -> Dict[str, Any]:
+        if not response_text:
+            return {}
+        return MSMEExtraction.model_validate_json(response_text).model_dump(exclude_none=True)
+
+    async def _extract_from_text_with_gemini(self, text: str) -> Dict[str, Any]:
+        """Extract natural-language details without treating filler as part of a name."""
+        from google.genai.errors import APIError
+
+        try:
+            from app.utils.client import get_genai_client
+            from google.genai import types
+
+            prompt = (
+                "Extract Indian small-business onboarding details from the user's message. "
+                "Return only the fields supported by the message; use null for everything else. "
+                "Do not guess, expand abbreviations, or include phrases such as 'name is' in a business name. "
+                "Keep locations separate from business_name. For example, "
+                "'shop name is Sivasai Textiles in Guntur' means business_name='Sivasai Textiles' "
+                "and address='Guntur, Andhra Pradesh'."
+            )
+            response = get_genai_client().models.generate_content(
+                model=settings.EXTRACTOR_MODEL or "gemini-3.8-flash",
+                contents=[prompt, text],
+                config=types.GenerateContentConfig(
+                    response_mime_type="application/json",
+                    response_schema=MSMEExtraction,
+                    temperature=0.1,
+                ),
+            )
+            return self._decode_extraction_response(response.text)
+        except (APIError, ValidationError) as e:
+            logger.warning("Gemini text extraction failed (%s)", type(e).__name__)
+            return {}
+
     async def _process_msme_intake(
         self,
         session: OnboardingSession,
@@ -674,12 +792,24 @@ class MerchantOnboardingService:
                         "pincode": flow_data.get("pincode"),
                         "upi_vpa": flow_data.get("upi_vpa") or flow_data.get("upi"),
                     }
-                    used_flow_json = True
             except json.JSONDecodeError:
                 logger.info("Ignoring malformed WhatsApp Flow JSON onboarding payload")
 
-        # 2. Audio Voice Note (multimodal Gemini extraction)
-        if not used_flow_json and message.message_type == MessageType.AUDIO and media_bytes:
+        # 2. Explicitly labelled text fields and natural-language extraction
+        if not extracted and message.text_content:
+            text = message.text_content
+            extracted = self._extract_from_text(text)
+            if not extracted.get("business_name"):
+                model_extracted = await self._extract_from_text_with_gemini(text)
+                if model_extracted.get("business_name"):
+                    model_extracted["business_name"] = self._normalize_business_name(
+                        model_extracted["business_name"],
+                        model_extracted,
+                    )
+                extracted.update({key: value for key, value in model_extracted.items() if value})
+
+        # 3. Audio Voice Note
+        if not extracted and message.message_type == MessageType.AUDIO and media_bytes:
             extracted = await self._extract_from_audio(media_bytes, session.preferred_language)
             if extracted.get("detected_language"):
                 det_lang = str(extracted["detected_language"]).lower().strip()
@@ -769,6 +899,78 @@ class MerchantOnboardingService:
         session.step = OnboardingStep.AWAITING_CONFIRMATION
         session.editing = False
         return self._build_confirmation_card(session, validation_errors)
+
+    def _extract_from_text(self, text: str) -> Dict[str, Any]:
+        result = {}
+
+        # GSTIN pattern
+        gst_match = re.search(r"\b([0-9]{2}[A-Z]{5}[0-9]{4}[A-Z]{1}[1-9A-Z]{1}Z[0-9A-Z]{1})\b", text, re.I)
+        if gst_match:
+            result["gstin"] = gst_match.group(1).upper()
+
+        # Udyam pattern
+        udyam_match = re.search(r"\b(UDYAM-[A-Z]{2}-[0-9]{2}-[0-9]{7})\b", text, re.I)
+        if udyam_match:
+            result["udyam_reg_no"] = udyam_match.group(1).upper()
+
+        # PAN pattern
+        pan_match = re.search(r"\b([A-Z]{5}[0-9]{4}[A-Z]{1})\b", text, re.I)
+        if pan_match and not result.get("gstin"):
+            result["pan"] = pan_match.group(1).upper()
+
+        # UPI pattern
+        upi_match = re.search(r"\b([a-zA-Z0-9.\-_]{2,64}@[a-zA-Z]{2,32})\b", text)
+        if upi_match:
+            result["upi_vpa"] = upi_match.group(1).lower()
+
+        # Pincode pattern
+        pin_match = re.search(r"\b([1-9][0-9]{5})\b", text)
+        if pin_match:
+            result["pincode"] = pin_match.group(1)
+
+        # Names extraction
+        biz_match = re.search(
+            r"(?:business(?:\s+name)?|shop(?:\s+name)?|dukaan|dukan|peru|name|store)\s*[:=]\s*([^,\n]+)",
+            text,
+            re.I,
+        )
+        if biz_match:
+            result["business_name"] = biz_match.group(1).strip()
+
+        owner_match = re.search(r"(?:owner|malik|proprietor)\s*[:=]\s*([^,\n]+)", text, re.I)
+        if owner_match:
+            result["owner_name"] = owner_match.group(1).strip()
+
+        addr_match = re.search(r"(?:address|pata|chiru|location)\s*[:=]\s*([^,\n]+)", text, re.I)
+        if addr_match:
+            result["address"] = addr_match.group(1).strip()
+        else:
+            city_match = re.search(r"\b(guntur|dharmavaram|sircilla|surat|coimbatore|madurai|hyderabad|vijayawada|varanasi|jaipur|ludhiana|tiruppur)\b", text, re.I)
+            if city_match:
+                city = city_match.group(1).title()
+                result["address"] = _CITY_ADDRESS_MAP.get(city, f"{city}, India")
+
+        return result
+
+    @staticmethod
+    def _normalize_business_name(value: str, extracted: Dict[str, Any]) -> str:
+        name = re.sub(
+            r"^(?:(?:my|our|the)\s+)?(?:shop(?:\s+name)?|business(?:\s+name)?|store|name)\s+(?:is|:)\s*",
+            "",
+            value.strip(),
+            flags=re.I,
+        )
+        location_match = re.search(
+            r"\s+in\s+(guntur|dharmavaram|sircilla|surat|coimbatore|madurai|hyderabad|"
+            r"vijayawada|varanasi|jaipur|ludhiana|tiruppur)\s*$",
+            name,
+            re.I,
+        )
+        if location_match:
+            city = location_match.group(1).title()
+            extracted.setdefault("address", _CITY_ADDRESS_MAP.get(city, f"{city}, India"))
+            name = name[: location_match.start()]
+        return name.strip()
 
     def _build_confirmation_card(
         self,
@@ -910,7 +1112,6 @@ class MerchantOnboardingService:
                             {
                                 "gstin": session.gstin,
                                 "udyam": session.udyam_reg_no,
-                                "pan": session.pan_number,
                                 "address": session.business_address,
                                 "pincode": session.pincode,
                                 "upi_vpa": session.upi_vpa,

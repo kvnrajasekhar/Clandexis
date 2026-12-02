@@ -168,8 +168,7 @@ async def handle_meta_webhook(
 
     # 3. Handle unregistered senders and stale onboarding buttons. The latter must
     # never enter transaction confirmation, even after the merchant is activated.
-    onboarding_messages = await run_in_threadpool(
-        meta_service.parse_unregistered_inbound_messages,
+    onboarding_messages = meta_service.parse_unregistered_inbound_messages(
         raw_json,
         include_registered_onboarding_actions=True,
     )
