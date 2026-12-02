@@ -1,5 +1,5 @@
 """
-FastAPI Webhook Service for Clandexis Invisible ERP on Google Cloud Run.
+FastAPI Webhook Service for Clandexis on Google Cloud Run.
 Provides Webhook endpoints for Meta WhatsApp Business Cloud API (Graph API v21.0),
 HMAC-SHA256 signature verification, and Outbound dispatching.
 """
@@ -7,9 +7,11 @@ HMAC-SHA256 signature verification, and Outbound dispatching.
 import logging
 import os
 from contextlib import asynccontextmanager
+from time import perf_counter
 from typing import Any, Dict, Optional
 
-from fastapi import BackgroundTasks, FastAPI, Depends, Header, HTTPException, Query, Request, Response, status
+from fastapi import FastAPI, Depends, Header, HTTPException, Query, Request, Response, status
+from fastapi.concurrency import run_in_threadpool
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import PlainTextResponse, RedirectResponse
 
@@ -23,6 +25,7 @@ logging.basicConfig(level=settings.LOG_LEVEL)
 logger = logging.getLogger("webhook-service")
 
 meta_service: Optional[MetaWhatsAppService] = None
+_inbound_in_progress: set[tuple[str, str]] = set()
 
 
 @asynccontextmanager
@@ -43,7 +46,7 @@ async def lifespan(app: FastAPI):
 
 
 app = FastAPI(
-    title="Clandexis Invisible ERP — Webhook & Dashboard API",
+    title="Clandexis — Webhook & Dashboard API",
     description="WhatsApp Meta Cloud API Ingestion, Ledger Operations & Judge Live Dashboard",
     version="1.1.0",
     lifespan=lifespan,
@@ -71,6 +74,14 @@ async def root_redirect():
         url=settings.whatsapp_chat_url,
         status_code=status.HTTP_307_TEMPORARY_REDIRECT
     )
+
+
+@app.get("/admin", include_in_schema=False)
+async def admin_console():
+    """Serve the standalone Admin Monitoring Console UI."""
+    from fastapi.responses import FileResponse
+    admin_html = Path(__file__).resolve().parent.parent / "app" / "static" / "admin.html"
+    return FileResponse(admin_html)
 
 
 
@@ -116,15 +127,14 @@ async def verify_meta_webhook(
 @app.post("/webhook")
 async def handle_meta_webhook(
     request: Request,
-    background_tasks: BackgroundTasks,
     x_hub_signature_256: Optional[str] = Header(None),
 ):
     """
     Inbound Webhook receiver for Meta WhatsApp messages (voice, image, text, interactive buttons).
     1. Validates HMAC-SHA256 signature.
     2. Parses into canonical InboundMessage.
-    3. Queues background processing.
-    4. Returns HTTP 200 immediately.
+    3. Processes messages in payload order, offloading blocking work.
+    4. Returns HTTP 200 after handling the batch.
     """
     raw_body = await request.body()
     app_secret = settings.META_APP_SECRET or ""
@@ -138,34 +148,52 @@ async def handle_meta_webhook(
         raise HTTPException(status_code=500, detail="WhatsApp service not ready")
 
     # 2. Parse and normalize registered messages
-    inbound_messages = meta_service.parse_webhook_payload(raw_json)
+    inbound_messages = await run_in_threadpool(meta_service.parse_webhook_payload, raw_json)
     
     for msg in inbound_messages:
+        event = (msg.sender_phone, msg.message_id)
+        if event in _inbound_in_progress:
+            continue
+        _inbound_in_progress.add(event)
         logger.info(
             f"Received InboundMessage: id={msg.message_id}, type={msg.message_type}, "
             f"sender={msg.sender_phone}, interactive_id={msg.interactive_id}"
         )
-        # Process inline so Cloud Run keeps CPU allocated until the reply is sent
         try:
             await process_inbound_message(msg)
         except Exception as e:
             logger.error(f"Failed to process message {msg.message_id}: {e}", exc_info=True)
+        finally:
+            _inbound_in_progress.discard(event)
 
-    # 3. Handle unregistered senders via dynamic WhatsApp onboarding workflow
-    unregistered_messages = []
-    if settings.ENABLE_WHATSAPP_ONBOARDING:
-        unregistered_messages = meta_service.parse_unregistered_inbound_messages(raw_json)
-        for unreg_msg in unregistered_messages:
-            logger.info(
-                f"Received Onboarding InboundMessage: id={unreg_msg.message_id}, type={unreg_msg.message_type}, "
-                f"sender={unreg_msg.sender_phone}, interactive_id={unreg_msg.interactive_id}"
+    # 3. Handle unregistered senders and stale onboarding buttons. The latter must
+    # never enter transaction confirmation, even after the merchant is activated.
+    onboarding_messages = await run_in_threadpool(
+        meta_service.parse_unregistered_inbound_messages,
+        raw_json,
+        include_registered_onboarding_actions=True,
+    )
+    if not settings.ENABLE_WHATSAPP_ONBOARDING:
+        onboarding_messages = [
+            message for message in onboarding_messages
+            if (
+                message.tenant_id != message.sender_phone
+                and meta_service.is_onboarding_action_id(message.interactive_id)
             )
-            try:
-                await process_onboarding_message(unreg_msg)
-            except Exception as e:
-                logger.error(f"Failed to process onboarding message {unreg_msg.message_id}: {e}", exc_info=True)
+        ]
+    for onboarding_message in onboarding_messages:
+        logger.info(
+            "Received onboarding message id=%s type=%s interactive_id=%s",
+            onboarding_message.message_id,
+            onboarding_message.message_type,
+            onboarding_message.interactive_id,
+        )
+        try:
+            await process_onboarding_message(onboarding_message)
+        except Exception as e:
+            logger.error("Failed to process onboarding message %s (%s)", onboarding_message.message_id, type(e).__name__)
 
-    total_received = len(inbound_messages) + len(unregistered_messages)
+    total_received = len(inbound_messages) + len(onboarding_messages)
     return {"status": "ok", "messages_received": total_received}
 
 
@@ -173,28 +201,53 @@ async def process_onboarding_message(message: InboundMessage):
     """
     Background worker passing unapproved / unregistered merchant message to Onboarding State Machine.
     """
-    logger.info(f"Processing onboarding message {message.message_id} for {message.sender_phone}...")
+    logger.info("Processing onboarding message id=%s", message.message_id)
+    outbound = None
     try:
         from app.services.merchant_onboarding import MerchantOnboardingService
-        service = MerchantOnboardingService()
+        from app.services.postgres_onboarding import PostgresOnboardingStore
+
+        store = (
+            PostgresOnboardingStore(settings.DATABASE_URL)
+            if settings.DATABASE_BACKEND == "postgres"
+            else None
+        )
+        service = MerchantOnboardingService(store=store)
         media_bytes = None
         if message.message_type in (MessageType.AUDIO, MessageType.IMAGE, MessageType.DOCUMENT):
             if meta_service is not None and message.media_id and message.media_mime_type:
                 media_bytes = await meta_service.download_media_bytes(message.media_id)
-        outbound = await service.handle_onboarding_message(message, media_bytes=media_bytes)
-        if meta_service and outbound:
-            if message.recipient_phone_id:
-                outbound.sender_phone_id = message.recipient_phone_id
-            await meta_service.dispatch_outbound(outbound, phone_number_id=message.recipient_phone_id)
-    except Exception as e:
-        logger.error(f"Onboarding flow failed for {message.sender_phone}: {e}", exc_info=True)
+            if not media_bytes:
+                outbound = OutboundMessage(
+                    recipient_phone=message.sender_phone,
+                    text_content="We couldn't read that attachment. Please resend it or type the details.",
+                )
+            else:
+                outbound = await service.handle_onboarding_message(message, media_bytes=media_bytes)
+        else:
+            outbound = await service.handle_onboarding_message(message, media_bytes=media_bytes)
+    except Exception as exc:
+        from app.core.observability import record_exception
+
+        error_id = record_exception(logger, "whatsapp.onboarding", exc)
+        outbound = OutboundMessage(
+            recipient_phone=message.sender_phone,
+            text_content=(
+                "We couldn't safely save your registration. Please retry the last step. "
+                f"Reference: {error_id}"
+            ),
+        )
+
+    if meta_service and outbound:
+        if message.recipient_phone_id:
+            outbound.sender_phone_id = message.recipient_phone_id
+        await meta_service.dispatch_outbound(outbound, phone_number_id=message.recipient_phone_id)
 
 
 async def process_inbound_message(message: InboundMessage):
-    """
-    Background worker passing normalized message to Agent Orchestrator.
-    """
-    logger.info(f"Processing inbound message {message.message_id} in background pipeline...")
+    """Process a normalized message and dispatch its reply before any PDF."""
+    logger.info("Processing inbound message %s", message.message_id)
+    started = perf_counter()
     try:
         from app.services.whatsapp_conversation import process_whatsapp_message
         media_bytes = None
@@ -208,33 +261,37 @@ async def process_inbound_message(message: InboundMessage):
                     recipient_phone=message.sender_phone,
                     text_content="Could not read the attachment. Please resend it or send the details as text."))
                 return
-        result, outbound = process_whatsapp_message(message, media_bytes=media_bytes)
-        logger.info("Orchestration completed for %s (%s)", message.message_id, type(result).__name__)
-        
-        # Generate only after a successful ledger result; all side effects are
-        # outside Firestore callbacks. Invoice errors never undo the committed sale.
-        from app.services.confirmation import AuthenticatedMerchant, PostingResult
-        from app.services.posting_flow import generate_posting_document
-        document = None
-        if isinstance(result, PostingResult):
-            try:
-                from pdf_service import generate_transaction_pdf
-                pdf_bytes, filename = generate_transaction_pdf(message.tenant_id, result.transaction_id)
-                document = {
-                    "status": "GENERATED",
-                    "filename": filename,
-                    "document_bytes": pdf_bytes,
-                }
-            except Exception:
-                try:
-                    document = generate_posting_document(AuthenticatedMerchant(message.tenant_id), result)
-                except Exception:
-                    document = None
+        result, outbound = await run_in_threadpool(
+            process_whatsapp_message, message, media_bytes=media_bytes,
+        )
+        logger.info("Orchestration completed for %s (%s) duration_ms=%.0f",
+                    message.message_id, type(result).__name__, (perf_counter() - started) * 1000)
 
         if meta_service:
             if message.recipient_phone_id:
                 outbound.sender_phone_id = message.recipient_phone_id
             await meta_service.dispatch_outbound(outbound, phone_number_id=message.recipient_phone_id)
+
+        from app.services.confirmation import AuthenticatedMerchant, PostingResult
+        from app.services.posting_flow import generate_posting_document
+        document = None
+        if isinstance(result, PostingResult) and result.intent == "SALE_INVOICE":
+            if settings.DATABASE_BACKEND == "postgres":
+                try:
+                    from pdf_service import generate_transaction_pdf
+                    pdf_bytes, filename = await run_in_threadpool(
+                        generate_transaction_pdf, message.tenant_id, result.transaction_id,
+                    )
+                    document = {"filename": filename, "document_bytes": pdf_bytes}
+                except Exception as exc:
+                    logger.warning("PostgreSQL transaction document unavailable (%s)", type(exc).__name__)
+                    document = {"status": "PENDING_RETRY"}
+            else:
+                document = await run_in_threadpool(
+                    generate_posting_document, AuthenticatedMerchant(message.tenant_id), result,
+                )
+
+        if meta_service:
             if document and document.get("document_bytes"):
                 await meta_service.dispatch_outbound(OutboundMessage(
                     recipient_phone=message.sender_phone,
@@ -253,8 +310,20 @@ async def process_inbound_message(message: InboundMessage):
                     text_content=f"📄 {document['filename']}",
                     sender_phone_id=message.recipient_phone_id,
                 ), phone_number_id=message.recipient_phone_id)
+            elif document and document.get("status") == "PENDING_RETRY":
+                await meta_service.dispatch_outbound(OutboundMessage(
+                    recipient_phone=message.sender_phone,
+                    text_content="Your sale is recorded. The invoice is unavailable right now. Tap PDF Invoice to try again.",
+                    sender_phone_id=message.recipient_phone_id,
+                ), phone_number_id=message.recipient_phone_id)
     except Exception as e:
         logger.error("Inbound processing failed (%s)", type(e).__name__)
+        if meta_service:
+            await meta_service.dispatch_outbound(OutboundMessage(
+                recipient_phone=message.sender_phone,
+                sender_phone_id=message.recipient_phone_id,
+                text_content="Clandexis couldn't finish this request. Check your recent activity before trying again.",
+            ))
 
 
 # ==============================================================================

@@ -31,6 +31,11 @@ from models.whatsapp_meta import (
 )
 
 logger = logging.getLogger("meta-whatsapp-handler")
+_LEGACY_BRAND = re.compile(r"\bClandexis (?:Invisible\s+)?ERP\b", re.IGNORECASE)
+
+
+def _customer_brand(text: Optional[str]) -> Optional[str]:
+    return _LEGACY_BRAND.sub("Clandexis", text) if text else text
 
 def resolve_sender(sender_phone: str) -> Optional[str]:
     from app.services.whatsapp_identity import resolve_phone
@@ -96,6 +101,8 @@ class MetaWhatsAppService:
                 contact_map = {c.wa_id: (c.profile.name if c.profile else None) for c in value.contacts or []}
 
                 for msg in value.messages:
+                    if self._is_onboarding_action(msg):
+                        continue
                     sender_wa_id = msg.from_user
                     from app.services.whatsapp_identity import normalize_phone
                     try:
@@ -165,10 +172,15 @@ class MetaWhatsAppService:
 
         return unregistered
 
-    def parse_unregistered_inbound_messages(self, raw_data: Dict[str, Any]) -> List[InboundMessage]:
+    def parse_unregistered_inbound_messages(
+        self,
+        raw_data: Dict[str, Any],
+        *,
+        include_registered_onboarding_actions: bool = False,
+    ) -> List[InboundMessage]:
         """
-        Parses messages from senders who do not have an active/approved merchant account yet.
-        Enables interactive WhatsApp merchant onboarding without dropping messages.
+        Parses onboarding messages from unregistered senders, plus optional stale onboarding
+        actions from registered senders so they cannot reach transaction processing.
         """
         inbound_messages: List[InboundMessage] = []
         try:
@@ -199,13 +211,14 @@ class MetaWhatsAppService:
                     if not re.fullmatch(r"\+[1-9][0-9]{1,14}", sender_phone):
                         continue
                     tenant_id = resolve_sender(sender_phone)
-                    if tenant_id:
+                    onboarding_action = self._is_onboarding_action(msg)
+                    if tenant_id and not (include_registered_onboarding_actions and onboarding_action):
                         continue  # Already registered
 
                     sender_name = contact_map.get(sender_wa_id)
                     canonical_msg = self._normalize_message(
                         msg=msg,
-                        tenant_id=sender_phone,
+                        tenant_id=tenant_id or sender_phone,
                         sender_phone=sender_phone,
                         sender_name=sender_name,
                         recipient_phone_id=incoming_pid,
@@ -220,6 +233,26 @@ class MetaWhatsAppService:
                         inbound_messages.append(canonical_msg)
 
         return inbound_messages
+
+    @staticmethod
+    def _is_onboarding_action(msg: MetaMessage) -> bool:
+        if msg.type != MetaMessageType.INTERACTIVE or not msg.interactive:
+            return False
+        action_id = (
+            msg.interactive.button_reply.id
+            if msg.interactive.button_reply
+            else msg.interactive.list_reply.id if msg.interactive.list_reply else None
+        )
+        return MetaWhatsAppService.is_onboarding_action_id(action_id)
+
+    @staticmethod
+    def is_onboarding_action_id(action_id: Optional[str]) -> bool:
+        if not action_id:
+            return False
+        return (
+            action_id.startswith(("MSME_ONBOARD_", "LANG_"))
+            or action_id in ("PIN_SKIP", "ONBOARD_START", "ONBOARD_RESET", "RESET")
+        )
 
     def _normalize_message(
         self,
@@ -343,6 +376,12 @@ class MetaWhatsAppService:
         """
         target_pid = phone_number_id or getattr(message, "sender_phone_id", None) or self.phone_number_id
         to_phone = message.recipient_phone.replace("+", "")
+        message = message.model_copy(update={
+            "text_content": _customer_brand(message.text_content),
+            "interactive_body": _customer_brand(message.interactive_body),
+            "interactive_header": _customer_brand(message.interactive_header),
+            "interactive_footer": _customer_brand(message.interactive_footer),
+        })
         
         # 1. Interactive List Card takes top precedence when list_sections is present (e.g. 10 Indian Languages picker)
         if (message.message_type == MessageType.INTERACTIVE_LIST or message.list_sections) and message.list_sections:
@@ -423,7 +462,7 @@ class MetaWhatsAppService:
         body_text: str,
         buttons: List[CanonicalButton],
         header_text: Optional[str] = None,
-        footer_text: Optional[str] = "Clandexis Invisible ERP",
+        footer_text: Optional[str] = "Clandexis",
         phone_number_id: Optional[str] = None,
     ) -> Optional[MetaSendResponse]:
         """
@@ -460,7 +499,7 @@ class MetaWhatsAppService:
         button_text: str,
         sections: List[CanonicalListSection],
         header_text: Optional[str] = None,
-        footer_text: Optional[str] = "Clandexis Invisible ERP",
+        footer_text: Optional[str] = "Clandexis",
         phone_number_id: Optional[str] = None,
     ) -> Optional[MetaSendResponse]:
         """

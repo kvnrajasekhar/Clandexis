@@ -1,6 +1,8 @@
 """Run explicitly with PostgreSQL configuration; no mocked database or ledger writes."""
 
+import asyncio
 import json, os
+from io import BytesIO
 from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 from uuid import uuid4
@@ -8,8 +10,11 @@ from pathlib import Path
 import hashlib, hmac
 import pytest
 from fastapi.testclient import TestClient
+from pypdf import PdfReader
 from app.services import postgres_ledger as ledger
 from app.services.postgres_db import PostgresDatabase
+from app.services.postgres_onboarding import PostgresOnboardingStore
+from app.services.merchant_onboarding import MerchantOnboardingService
 from app.services.confirmation import get_confirmation_service, button_id
 from app.services import posting_flow
 from app.services.whatsapp_conversation import process_whatsapp_message
@@ -17,6 +22,7 @@ from models.canonical import InboundMessage, MessageType
 from tests.auth_helpers import configure_demo, sign_in, META_SECRET
 from seed.postgres_textile import seed_demo_data
 from app.schemas.transaction import (
+    PaymentStatus,
     TransactionCandidate,
     ExtractionResponse,
     ProcessingResult,
@@ -73,11 +79,12 @@ def app_client(monkeypatch, tmp_path):
     class Meta(application.MetaWhatsAppService):
         def __init__(self):
             self.phone_number_id = "phone"
+            self.allowed_phone_number_ids = {"phone"}
 
         async def close(self):
             pass
 
-        async def dispatch_outbound(self, outbound):
+        async def dispatch_outbound(self, outbound, phone_number_id=None):
             sent.append(outbound)
 
     monkeypatch.setattr(application, "MetaWhatsAppService", Meta)
@@ -146,6 +153,111 @@ def callback(client, phone, event, kind, fields):
     )
 
 
+def test_durable_onboarding_survives_service_restart_and_deduplicates(app_client):
+    _, db, _, _, _, _, _, _ = app_client
+    phone = "+91" + str(int(uuid4().hex[:10], 16) % 9000000000 + 1000000000)
+
+    class RecordingStore(PostgresOnboardingStore):
+        activated_merchant_id = None
+
+        def finish(self, message, token, session_state, *, activate_merchant=False):
+            merchant_id = super().finish(
+                message,
+                token,
+                session_state,
+                activate_merchant=activate_merchant,
+            )
+            if activate_merchant:
+                self.activated_merchant_id = merchant_id
+            return merchant_id
+
+    store = RecordingStore(application.settings.DATABASE_URL)
+
+    def run(message):
+        return asyncio.run(MerchantOnboardingService(sessions={}, store=store).handle_onboarding_message(message))
+
+    def inbound(event, *, kind=MessageType.TEXT, text_content=None, interactive_id=None):
+        return InboundMessage(
+            message_id=event,
+            tenant_id=phone,
+            sender_phone=phone,
+            message_type=kind,
+            text_content=text_content,
+            interactive_id=interactive_id,
+        )
+
+    merchant_id = None
+    try:
+        run(inbound("onboard-start", text_content="Hello"))
+        run(inbound(
+            "onboard-language",
+            kind=MessageType.INTERACTIVE_LIST,
+            interactive_id="LANG_EN",
+        ))
+        card = run(inbound(
+            "onboard-details",
+            text_content='{"business_name":"Sivasai Textiles","address":"Guntur, Andhra Pradesh"}',
+        ))
+        confirm_id = next(button.id for button in card.buttons if button.id.startswith("MSME_ONBOARD_CONFIRM_"))
+        final = run(inbound(
+            "onboard-confirm",
+            kind=MessageType.INTERACTIVE_BUTTON,
+            text_content="Confirm & Start",
+            interactive_id=confirm_id,
+        ))
+        merchant_id = store.activated_merchant_id
+        assert merchant_id
+        assert "ACTIVE" in (final.text_content or "")
+
+        replay = run(inbound(
+            "onboard-confirm",
+            kind=MessageType.INTERACTIVE_BUTTON,
+            text_content="Confirm & Start",
+            interactive_id=confirm_id,
+        ))
+        assert "already active" in (replay.text_content or "").lower()
+
+        with db.transaction(merchant_id) as conn:
+            row = conn.execute(
+                "SELECT phone_e164, business_name, is_approved FROM merchants WHERE id=%s",
+                (merchant_id,),
+            ).fetchone()
+            assert row == {
+                "phone_e164": phone,
+                "business_name": "Sivasai Textiles",
+                "is_approved": True,
+            }
+        import psycopg
+
+        with psycopg.connect(application.settings.DATABASE_URL) as conn:
+            conn.execute("SELECT set_config('app.onboarding_phone', %s, true)", (phone,))
+            session = conn.execute(
+                "SELECT step, session_state FROM merchant_onboarding_sessions WHERE sender_phone=%s",
+                (phone,),
+            ).fetchone()
+            done_events = conn.execute(
+                "SELECT count(*) FROM merchant_onboarding_events "
+                "WHERE sender_phone=%s AND processing_status='DONE'",
+                (phone,),
+            ).fetchone()[0]
+            assert session[0] == "COMPLETED"
+            assert "business_name" not in session[1]
+            assert done_events == 4
+
+    finally:
+        import psycopg
+
+        with psycopg.connect(application.settings.DATABASE_URL) as conn:
+            conn.execute("SELECT set_config('app.onboarding_phone', %s, true)", (phone,))
+            conn.execute(
+                "DELETE FROM merchant_onboarding_sessions WHERE sender_phone=%s",
+                (phone,),
+            )
+            if merchant_id:
+                conn.execute("SELECT set_config('app.merchant_id', %s, true)", (merchant_id,))
+                conn.execute("DELETE FROM merchants WHERE id=%s", (merchant_id,))
+
+
 def mock_pipeline(monkeypatch, tx):
     monkeypatch.setattr(
         orchestrator,
@@ -192,7 +304,15 @@ def test_sale_repayment_invoice_dashboard_and_replay(app_client, monkeypatch):
         == 150
     )
     assert any("COMMITTED" in (m.text_content or "") for m in sent)
-    assert len(list(root.rglob("*.pdf"))) == 1
+    automatic_invoice = sent[-1].document_bytes
+    assert automatic_invoice and automatic_invoice.startswith(b"%PDF")
+    invoice_text = PdfReader(BytesIO(automatic_invoice)).pages[0].extract_text()
+    for value in ("INV-000001", "INR 10,000.00", "INR 2,000.00", "INR 8,000.00", "Clandexis"):
+        assert value in invoice_text
+    assert text(client, phone, "send invoice", "invoice-request").status_code == 200
+    assert sent[-1].document_bytes == automatic_invoice
+    assert text(client, phone, "send invoice", "invoice-request").status_code == 200
+    assert sent[-1].document_bytes == automatic_invoice
     confirm(client, phone, cid, "confirm")
     confirm(client, phone, cid, "confirm-again")
     assert ledger.get_daily_summary(merchant).sales_total == 10000
@@ -209,7 +329,7 @@ def test_sale_repayment_invoice_dashboard_and_replay(app_client, monkeypatch):
         t for t in ledger.list_transactions(merchant) if t["intent"] == "SALE_INVOICE"
     )
     response = client.get("/api/v1/dashboard/transactions/" + tx["txn_id"] + "/invoice")
-    assert response.status_code == 200 and response.content.startswith(b"%PDF")
+    assert response.status_code == 200 and response.content == automatic_invoice
     assert client.get("/api/v1/dashboard/inventory").status_code == 200
     assert client.get("/api/v1/dashboard/parties").status_code == 200
     assert client.get("/api/v1/dashboard/candidates").status_code == 200
@@ -247,7 +367,6 @@ def test_sale_repayment_invoice_dashboard_and_replay(app_client, monkeypatch):
         ).current_stock
         == 150
     )
-    assert len(list(root.rglob("*.pdf"))) == 1
     text(client, phone, "PDF ledgers kavali", "report")
     assert ledger.get_daily_summary(merchant).sales_total == 10000
 
@@ -408,20 +527,18 @@ def test_dashboard_extraction_stage_auth_and_csrf(app_client, monkeypatch):
 def test_failure_does_not_undo_commit_or_allow_excess_stock(app_client, monkeypatch):
     client, db, merchant, other, phone, second, sent, root = app_client
 
-    class BrokenDocuments:
-        def generate_document(self, *args):
-            raise RuntimeError("secret-never-expose")
+    def broken_pdf(*args):
+        raise RuntimeError("secret-never-expose")
 
-    monkeypatch.setattr(posting_flow, "_invoice_service", BrokenDocuments())
+    monkeypatch.setattr("pdf_service.generate_transaction_pdf", broken_pdf)
     mock_pipeline(monkeypatch, sale())
     text(client, phone, "sale", "start")
     cid = sent[-1].buttons[0].id.split(":")[-1]
     confirm(client, phone, cid, "confirm")
     assert ledger.get_daily_summary(merchant).sales_total == 10000
-    assert (
-        "PENDING_RETRY" in sent[-1].text_content
-        and "secret-never-expose" not in sent[-1].text_content
-    )
+    assert "COMMITTED" in sent[-2].text_content
+    assert "Tap PDF Invoice to try again" in sent[-1].text_content
+    assert not sent[-1].document_bytes and "secret-never-expose" not in sent[-1].text_content
     large = sale().model_copy(deep=True)
     large.items[0].quantity = 200
     large.items[0].line_total = 40000
@@ -454,11 +571,68 @@ def test_unknown_catalog_item_is_held_before_confirm_button(app_client, monkeypa
     text(client, phone, "Sold 50 mystery widgets", "unknown-product")
 
     assert not sent[-1].buttons
+    assert all(item.item_name != "Mystery Widget" for item in ledger.get_inventory(merchant))
     assert ledger.get_daily_summary(merchant).sales_count == 0
     with db.transaction(merchant) as conn:
         assert conn.execute(
             "SELECT count(*) AS n FROM transactions WHERE merchant_id=%s", (merchant,)
         ).fetchone()["n"] == before
+
+
+def test_first_sale_waits_for_inventory_and_stock_confirmation_sends_no_pdf(app_client, monkeypatch):
+    client, db, _, _, _, _, sent, _ = app_client
+    merchant = str(uuid4())
+    phone = "+91" + str(int(uuid4().hex[:10], 16) % 9000000000 + 1000000000)
+    with db.transaction(merchant) as conn:
+        conn.execute(
+            "INSERT INTO merchants(id, phone_e164, is_approved, business_name) VALUES (%s, %s, true, 'New Shop')",
+            (merchant, phone),
+        )
+    monkeypatch.setattr(application.settings, "WHATSAPP_DEMO_PHONE_MAP", json.dumps({phone: merchant}))
+
+    first_name, second_name = "నీలి చీరలు", "నూలు చీరలు"
+    proposed_sale = sale().model_copy(deep=True)
+    proposed_sale.items[0].item_name = first_name
+    proposed_sale.items[0].quantity = 5
+    proposed_sale.items[0].unit = "చీరలు"
+    proposed_sale.items[0].line_total = 1000
+    proposed_sale.total_amount = proposed_sale.amount_paid = 1000
+    proposed_sale.credit_amount = 0
+    proposed_sale.payments[0].amount = 1000
+    proposed_sale.payment_status = PaymentStatus.PAID
+    mock_pipeline(monkeypatch, proposed_sale)
+
+    assert text(client, phone, "Sold five blue sarees", "sale-before-stock").status_code == 200
+    assert "starting inventory first" in sent[-1].text_content
+    assert not sent[-1].buttons and ledger.list_candidates(merchant) == []
+    assert ledger.get_inventory(merchant) == []
+
+    mock_pipeline(monkeypatch, TransactionCandidate(
+        transaction_type="stock_added", validation_status="ACCEPTED",
+        items=[dict(item_name=first_name, quantity=45, unit="pieces"),
+               dict(item_name=second_name, quantity=20, unit="pieces")],
+    ))
+    text(client, phone, "I have 45 blue sarees and 20 cotton sarees in stock", "first-stock")
+    stock_candidate = sent[-1].buttons[0].id.split(":")[-1]
+    assert ledger.get_inventory(merchant) == []
+    num_sent = len(sent)
+    confirm(client, phone, stock_candidate, "stock-in-confirm")
+    assert len(sent) == num_sent + 1
+    assert sent[-1].text_content == "✅ Inventory updated."
+    assert not sent[-1].buttons and not sent[-1].document_bytes and not sent[-1].document_url
+    assert {item.item_name: item.current_stock for item in ledger.get_inventory(merchant)} == {
+        first_name: 45, second_name: 20,
+    }
+
+    mock_pipeline(monkeypatch, proposed_sale)
+    text(client, phone, "Sold five blue sarees", "sale-after-stock")
+    sale_candidate = sent[-1].buttons[0].id.split(":")[-1]
+    confirm(client, phone, sale_candidate, "sale-confirm")
+    assert sent[-1].document_bytes.startswith(b"%PDF")
+    confirm(client, phone, sale_candidate, "sale-confirm")
+    assert {item.item_name: item.current_stock for item in ledger.get_inventory(merchant)} == {
+        first_name: 40, second_name: 20,
+    }
 
 
 def test_stock_hindi_context_unknown_sender_and_database_isolation(
@@ -540,7 +714,11 @@ def test_provider_failure_can_retry_same_persisted_event(app_client, monkeypatch
     pipeline.interpreter = SimpleNamespace(interpret=interpret)
     monkeypatch.setattr(orchestrator, "pipeline", pipeline)
     text(client, phone, "Sold 50 shirts", "retry-source")
-    assert not sent
+    assert "couldn't finish" in sent[-1].text_content
+    with db.transaction(merchant) as conn:
+        event = conn.execute("""SELECT processing_status FROM workflow_messages
+            WHERE merchant_id=%s AND external_message_id='retry-source'""", (merchant,)).fetchone()
+    assert event["processing_status"] == "FAILED"
     text(client, phone, "Sold 50 shirts", "retry-source")
     assert sent[-1].buttons and len(provider_calls) == 2
     text(client, phone, "Sold 50 shirts", "retry-source")
